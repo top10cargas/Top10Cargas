@@ -581,9 +581,9 @@
       </div>
 
       <div class="flex items-center gap-2 flex-wrap sm:flex-nowrap">
-        <button onclick="app.openServerConfigModal()" class="px-3 py-1.5 sm:px-4 sm:py-2 bg-wine-900 hover:bg-wine-800 text-yellowbrand-300 text-xs font-bold rounded-xl border border-yellowbrand-500/40 flex items-center gap-1.5 transition" title="Configurar conexão com o servidor próprio">
-          <i data-lucide="server" class="w-3.5 h-3.5 sm:w-4 sm:h-4 text-yellowbrand-400"></i> Servidor
-          <span id="admin-server-status-dot" class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" title="Status da conexão com o servidor"></span>
+        <button onclick="app.openServerConfigModal()" class="px-3 py-1.5 sm:px-4 sm:py-2 bg-wine-900 hover:bg-wine-800 text-yellowbrand-300 text-xs font-bold rounded-xl border border-yellowbrand-500/40 flex items-center gap-1.5 transition" title="Configurar conexão com o banco de dados Cloudflare D1">
+          <i data-lucide="server" class="w-3.5 h-3.5 sm:w-4 sm:h-4 text-yellowbrand-400"></i> Cloudflare DB
+          <span id="admin-server-status-dot" class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" title="Status da conexão com o banco de dados"></span>
         </button>
         <button onclick="app.refreshAdminData()" class="px-3 py-1.5 sm:px-4 sm:py-2 bg-wine-800 hover:bg-wine-700 text-yellowbrand-300 text-xs font-bold rounded-xl border border-yellowbrand-500/30 flex items-center gap-1.5 transition" title="Recarregar cotações e usuários do servidor">
           <i data-lucide="refresh-cw" class="w-3.5 h-3.5 sm:w-4 sm:h-4"></i> Atualizar
@@ -595,6 +595,20 @@
           <i data-lucide="sparkles" class="w-3.5 h-3.5 sm:w-4 sm:h-4 text-yellowbrand-400"></i> Limpar
         </button>
       </div>
+    </div>
+
+    <!-- Alerta de Sincronização Cloudflare D1 (Exibido apenas se a API estiver offline/não configurada) -->
+    <div id="admin-db-warning-banner" class="hidden mb-4 p-3.5 bg-rose-50 border border-rose-200 rounded-xl shadow-xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs text-rose-900">
+      <div class="flex items-start gap-2.5">
+        <i data-lucide="alert-triangle" class="w-4 h-4 text-rose-600 mt-0.5 flex-shrink-0"></i>
+        <div>
+          <strong class="font-bold block">Banco de Dados Cloudflare Desconectado</strong>
+          <span id="admin-db-warning-message" class="text-rose-700">Configure a URL do seu Cloudflare Worker em js/config.js para ver contas e cotações de outros dispositivos.</span>
+        </div>
+      </div>
+      <button onclick="app.openServerConfigModal()" class="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-lg text-xs transition flex-shrink-0">
+        Configurar Cloudflare DB
+      </button>
     </div>
 
     <!-- Banner de Status de Manutenção & Limpeza Programada -->
@@ -1960,7 +1974,7 @@
             <i data-lucide="server" class="w-6 h-6"></i>
           </div>
           <div>
-            <h3 class="font-black text-lg text-wine-950">Servidor Próprio de Dados</h3>
+            <h3 class="font-black text-lg text-wine-950">Banco de Dados Cloudflare (Workers + D1)</h3>
             <p class="text-xs text-stone-500">Sincronização centralizada para acessar de qualquer dispositivo</p>
           </div>
         </div>
@@ -1978,10 +1992,14 @@
           </span>
         </div>
         <div id="server-modal-stats-info" class="text-xs text-stone-600 space-y-1 hidden">
-          <p>📡 Servidor ativo: <strong id="server-modal-name" class="text-slate-800">Top10 Cargas API</strong></p>
-          <p>👥 Usuários no servidor: <strong id="server-modal-users-count" class="text-wine-950">0</strong></p>
-          <p>📦 Cotações no servidor: <strong id="server-modal-quotes-count" class="text-wine-950">0</strong></p>
+          <p>📡 Banco ativo: <strong id="server-modal-name" class="text-slate-800">Cloudflare D1</strong></p>
+          <p>👥 Usuários no banco: <strong id="server-modal-users-count" class="text-wine-950">0</strong></p>
+          <p>📦 Cotações no banco: <strong id="server-modal-quotes-count" class="text-wine-950">0</strong></p>
           <p class="text-[10px] text-stone-400">Última sincronização: <span id="server-modal-last-sync">Agora</span></p>
+        </div>
+        <div id="server-modal-error-box" class="text-xs space-y-1 hidden">
+          <p class="text-rose-600 font-semibold">⚠️ <span id="server-modal-error-text">Falha ao conectar com a API Cloudflare.</span></p>
+          <p class="text-[11px] text-stone-500">Enquanto estiver offline, o sistema exibe apenas dados locais deste navegador (LocalStorage). Para todos os clientes sincronizarem, informe a URL do Worker em <code>js/config.js</code>.</p>
         </div>
       </div>
 
@@ -1989,12 +2007,12 @@
       <form onsubmit="app.handleSaveServerConfig(event)" class="mt-4 space-y-4">
         <div>
           <label class="block text-xs font-bold text-slate-800 mb-1.5">
-            URL Base da API do Servidor:
+            URL Base da API (Cloudflare Worker):
           </label>
-          <input type="url" id="server-config-url-input" placeholder="https://top10cargas.com/api" required
+          <input type="url" id="server-config-url-input" placeholder="https://top10cargas-api.seu-subdominio.workers.dev/api" required
             class="w-full px-4 py-2.5 text-xs sm:text-sm font-mono border border-stone-300 rounded-xl focus:outline-none focus:border-wine-800 transition">
           <p class="text-[11px] text-stone-400 mt-1 leading-snug">
-            Exemplos: <code>https://top10cargas.com/api</code> (Hospedagem Web com PHP) ou <code>http://localhost:3000/api</code> (Servidor Node.js local).
+            Exemplos: <code>https://top10cargas-api.seu-usuario.workers.dev/api</code> (Cloudflare Worker) ou <code>https://top10cargas.com/api</code> (com Cloudflare Route).
           </p>
         </div>
 

@@ -27,17 +27,32 @@ const STORAGE_KEYS = {
 };
 
 const SERVER_CONFIG = {
+  normalizeUrl(rawUrl) {
+    if (!rawUrl || !String(rawUrl).trim()) return '';
+    let clean = String(rawUrl).trim().replace(/\/+$/, '');
+    // Evita duplicar /api e garante que URLs de Cloudflare Worker (*.workers.dev) apontem para /api
+    if (!clean.endsWith('/api')) {
+      clean += '/api';
+    }
+    return clean;
+  },
   getUrl() {
+    if (typeof window !== 'undefined' && window.TOP10_SERVER_CONFIG && window.TOP10_SERVER_CONFIG.serverUrl && window.TOP10_SERVER_CONFIG.serverUrl.trim()) {
+      const configUrl = this.normalizeUrl(window.TOP10_SERVER_CONFIG.serverUrl);
+      const custom = localStorage.getItem(STORAGE_KEYS.SERVER_URL);
+      // Se o admin salvou uma URL customizada diferente da padrão quebrada, respeita; caso contrário usa config.js
+      if (custom && custom.trim() && !custom.includes('top10cargas.com/api')) {
+        return this.normalizeUrl(custom);
+      }
+      return configUrl;
+    }
     const custom = localStorage.getItem(STORAGE_KEYS.SERVER_URL);
     if (custom && custom.trim()) {
-      return custom.trim().replace(/\/+$/, '');
-    }
-    if (typeof window !== 'undefined' && window.TOP10_SERVER_CONFIG && window.TOP10_SERVER_CONFIG.serverUrl && window.TOP10_SERVER_CONFIG.serverUrl.trim()) {
-      return window.TOP10_SERVER_CONFIG.serverUrl.trim().replace(/\/+$/, '');
+      return this.normalizeUrl(custom);
     }
     if (typeof window !== 'undefined' && window.location && window.location.protocol.startsWith('http')) {
       const host = window.location.hostname || '';
-      // Se não for o domínio do GitHub Pages (que não roda backend)
+      // Se não for o domínio padrão *.github.io (que não possui rotas /api sem Cloudflare Route)
       if (!host.endsWith('github.io')) {
         return window.location.origin + '/api';
       }
@@ -46,7 +61,7 @@ const SERVER_CONFIG = {
   },
   setUrl(url) {
     if (url && url.trim()) {
-      localStorage.setItem(STORAGE_KEYS.SERVER_URL, url.trim().replace(/\/+$/, ''));
+      localStorage.setItem(STORAGE_KEYS.SERVER_URL, this.normalizeUrl(url));
     } else {
       localStorage.removeItem(STORAGE_KEYS.SERVER_URL);
     }
@@ -112,6 +127,9 @@ class Store {
     this.serverConfig = SERVER_CONFIG;
     this.serverOnline = false;
     this.serverLastSync = null;
+    this.serverError = null;
+    this.serverDatabaseName = null;
+    this._syncPromise = null;
     this.init();
   }
 
@@ -274,244 +292,433 @@ class Store {
   }
 
   // ========================================================
-  // SINCRONIZAÇÃO COM SERVIDOR PRÓPRIO
+  // SINCRONIZAÇÃO COM CLOUDFLARE D1 / SERVIDOR CENTRAL
   // ========================================================
+
+  async _fetchJson(url, options = {}, timeoutMs = 5000) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, Object.assign({}, options, {
+        signal: controller.signal,
+        cache: options.cache || 'no-store'
+      }));
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      const rawText = await res.text();
+      if (!contentType.includes('application/json')) {
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status} (o servidor retornou página HTML/404 em vez de API JSON — configure a URL do Cloudflare Worker em js/config.js)`);
+        }
+        throw new Error('Resposta inválida da API (esperado JSON).');
+      }
+      const data = rawText ? JSON.parse(rawText) : {};
+      if (!res.ok) {
+        throw new Error(data.error || `Servidor retornou status HTTP ${res.status}`);
+      }
+      return data;
+    } catch (err) {
+      if (err.name === 'AbortError') {
+        throw new Error(`Tempo de resposta excedido (${Math.round(timeoutMs / 1000)}s)`);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  _mergeUsersFromServer(serverUsers, keepIds = new Set()) {
+    const staticData = getStaticSource();
+    const adminEmail = (staticData.ADMIN_CREDENTIALS.email || '').toLowerCase();
+    const demoUserIds = new Set((staticData.DEFAULT_USERS || []).map(u => u.id));
+    const validServerUsers = (serverUsers || []).filter(u => u && u.email && u.email.toLowerCase() !== adminEmail);
+    const serverIds = new Set(validServerUsers.map(u => u.id));
+    const serverEmails = new Set(validServerUsers.map(u => u.email.toLowerCase()));
+
+    // Remove usuários que foram excluídos no servidor (mantém admin, pendentes, recém-enviados e demo se servidor vazio)
+    this.users = this.users.filter(lu => {
+      if (!lu) return false;
+      const luEmail = (lu.email || '').toLowerCase();
+      if (luEmail === adminEmail || lu.role === 'admin') return true;
+      if (lu._pendingSync || keepIds.has(lu.id)) return true;
+      if (serverIds.has(lu.id) || (luEmail && serverEmails.has(luEmail))) return true;
+      if (validServerUsers.length === 0 && demoUserIds.has(lu.id)) return true;
+      return false;
+    });
+
+    validServerUsers.forEach(su => {
+      const suEmail = su.email.toLowerCase();
+      const localIdx = this.users.findIndex(lu =>
+        lu && (lu.id === su.id || (lu.email && lu.email.toLowerCase() === suEmail))
+      );
+      if (localIdx >= 0) {
+        const localUser = this.users[localIdx];
+        if (localUser._pendingSync) return;
+        const localPwd = localUser.password;
+        this.users[localIdx] = Object.assign({}, localUser, su, { _pendingSync: false });
+        if (!this.users[localIdx].password && localPwd) {
+          this.users[localIdx].password = localPwd;
+        }
+      } else {
+        this.users.push(Object.assign({}, su, { _pendingSync: false }));
+      }
+    });
+
+    this.ensureAdminUser();
+    this.saveUsers();
+  }
+
+  _mergeQuotesFromServer(serverQuotes, keepIds = new Set()) {
+    const staticData = getStaticSource();
+    const demoQuoteIds = new Set((staticData.DEFAULT_QUOTES || []).map(q => q.id));
+    const validServerQuotes = (serverQuotes || []).filter(q => q && q.id);
+    const serverIds = new Set(validServerQuotes.map(q => q.id));
+
+    // Remove cotações excluídas no servidor (mantém pendentes, recém-enviadas e demo se servidor vazio)
+    this.quotes = this.quotes.filter(lq => {
+      if (!lq || !lq.id) return false;
+      if (lq._pendingSync || keepIds.has(lq.id)) return true;
+      if (serverIds.has(lq.id)) return true;
+      if (validServerQuotes.length === 0 && demoQuoteIds.has(lq.id)) return true;
+      return false;
+    });
+
+    validServerQuotes.forEach(sq => {
+      const localIdx = this.quotes.findIndex(lq => lq && lq.id === sq.id);
+      if (localIdx >= 0) {
+        const localQuote = this.quotes[localIdx];
+        if (localQuote._pendingSync) return;
+        const localImg = localQuote.packageImage;
+        this.quotes[localIdx] = Object.assign({}, localQuote, sq, { _pendingSync: false });
+        if (!this.quotes[localIdx].packageImage && localImg) {
+          this.quotes[localIdx].packageImage = localImg;
+        }
+      } else {
+        this.quotes.unshift(Object.assign({}, sq, { _pendingSync: false }));
+      }
+    });
+
+    // Ordena mais recentes primeiro
+    this.quotes.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+    this.saveQuotes();
+  }
+
+  _mergeMessagesFromServer(serverMessages) {
+    (serverMessages || []).forEach(sm => {
+      if (!sm || !sm.id) return;
+      const localIdx = this.messages.findIndex(lm => lm && lm.id === sm.id);
+      if (localIdx >= 0) {
+        if (!this.messages[localIdx]._pendingSync) {
+          this.messages[localIdx] = Object.assign({}, this.messages[localIdx], sm, { _pendingSync: false });
+        }
+      } else {
+        this.messages.push(Object.assign({}, sm, { _pendingSync: false }));
+      }
+    });
+    this.messages.sort((a, b) => new Date(a.timestamp || 0) - new Date(b.timestamp || 0));
+    this.saveMessages();
+  }
+
+  async _flushPendingToServer(baseUrl, serverUsersCount = 0, serverQuotesCount = 0) {
+    const staticData = getStaticSource();
+    const adminEmail = (staticData.ADMIN_CREDENTIALS.email || '').toLowerCase();
+    const isFreshServer = serverUsersCount === 0 && serverQuotesCount === 0;
+    const demoUserIds = new Set((staticData.DEFAULT_USERS || []).map(u => u.id));
+    const demoQuoteIds = new Set((staticData.DEFAULT_QUOTES || []).map(q => q.id));
+
+    const uploadedUserIds = new Set();
+    const uploadedQuoteIds = new Set();
+
+    const pendingUsers = this.users.filter(u =>
+      u && u.email && u.email.toLowerCase() !== adminEmail &&
+      (u._pendingSync || (isFreshServer && !demoUserIds.has(u.id)))
+    );
+
+    for (const u of pendingUsers) {
+      try {
+        const cleanUser = Object.assign({}, u);
+        delete cleanUser._pendingSync;
+        await this._fetchJson(`${baseUrl}/users`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(cleanUser)
+        }, 5000);
+        u._pendingSync = false;
+        uploadedUserIds.add(u.id);
+      } catch (e) {
+        console.warn('Falha ao reenviar usuário pendente:', e.message);
+      }
+    }
+
+    const pendingQuotes = this.quotes.filter(q =>
+      q && q.id && (q._pendingSync || (isFreshServer && !demoQuoteIds.has(q.id)))
+    );
+
+    for (const q of pendingQuotes) {
+      try {
+        const cleanQuote = Object.assign({}, q);
+        delete cleanQuote._pendingSync;
+        await this._fetchJson(`${baseUrl}/quotes`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(cleanQuote)
+        }, 6000);
+        q._pendingSync = false;
+        uploadedQuoteIds.add(q.id);
+      } catch (e) {
+        console.warn('Falha ao reenviar cotação pendente:', e.message);
+      }
+    }
+
+    const pendingMsgs = this.messages.filter(m => m && m._pendingSync);
+    for (const m of pendingMsgs) {
+      try {
+        const cleanMsg = Object.assign({}, m);
+        delete cleanMsg._pendingSync;
+        await this._fetchJson(`${baseUrl}/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(cleanMsg)
+        }, 5000);
+        m._pendingSync = false;
+      } catch (e) {
+        console.warn('Falha ao reenviar mensagem pendente:', e.message);
+      }
+    }
+
+    return { uploadedUserIds, uploadedQuoteIds };
+  }
 
   async syncWithServer() {
     if (!this.serverConfig.isEnabled()) {
       this.serverOnline = false;
+      this.serverError = 'Sincronização desativada nas configurações.';
       return false;
     }
-    const baseUrl = this.serverConfig.getUrl();
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 3500);
-      const healthRes = await fetch(`${baseUrl}/health.php`, { signal: controller.signal }).catch(() => null);
-      clearTimeout(timeoutId);
+    if (this._syncPromise) return this._syncPromise;
 
-      if (!healthRes || !healthRes.ok) {
+    this._syncPromise = (async () => {
+      const baseUrl = this.serverConfig.getUrl();
+      try {
+        // Tenta primeiro a rota rápida /sync (Cloudflare Worker + D1)
+        let syncData = null;
+        try {
+          syncData = await this._fetchJson(`${baseUrl}/sync`, {}, 5000);
+        } catch (syncErr) {
+          // Fallback para APIs legadas PHP/Express (/health.php + /users.php + /quotes.php + /messages.php)
+          const healthData = await this._fetchJson(`${baseUrl}/health.php`, {}, 4000);
+          this.serverDatabaseName = healthData.database || healthData.server || 'API Central';
+          const [uData, qData, mData] = await Promise.all([
+            this._fetchJson(`${baseUrl}/users.php`, {}, 5000).catch(() => ({ users: [] })),
+            this._fetchJson(`${baseUrl}/quotes.php`, {}, 5000).catch(() => ({ quotes: [] })),
+            this._fetchJson(`${baseUrl}/messages.php`, {}, 5000).catch(() => ({ messages: [] }))
+          ]);
+          syncData = {
+            users: uData.users || [],
+            quotes: qData.quotes || [],
+            messages: mData.messages || []
+          };
+        }
+
+        this.serverOnline = true;
+        this.serverError = null;
+        this.serverLastSync = new Date().toISOString();
+        if (!this.serverDatabaseName) {
+          this.serverDatabaseName = 'Cloudflare D1';
+        }
+
+        const serverUsers = Array.isArray(syncData.users) ? syncData.users : [];
+        const serverQuotes = Array.isArray(syncData.quotes) ? syncData.quotes : [];
+        const serverMessages = Array.isArray(syncData.messages) ? syncData.messages : [];
+
+        // Sobe eventuais registros criados offline antes de mesclar
+        const { uploadedUserIds, uploadedQuoteIds } = await this._flushPendingToServer(baseUrl, serverUsers.length, serverQuotes.length);
+
+        this._mergeUsersFromServer(serverUsers, uploadedUserIds);
+        this._mergeQuotesFromServer(serverQuotes, uploadedQuoteIds);
+        this._mergeMessagesFromServer(serverMessages);
+
+        this.syncUsersFromQuotes();
+        this.notifyListeners();
+        return true;
+      } catch (e) {
         this.serverOnline = false;
+        this.serverError = e.message || 'Não foi possível conectar ao banco Cloudflare.';
         return false;
+      } finally {
+        this._syncPromise = null;
       }
+    })();
 
-      this.serverOnline = true;
-      this.serverLastSync = new Date().toISOString();
-
-      // 1. Sincroniza usuários do servidor
-      try {
-        const usersRes = await fetch(`${baseUrl}/users.php`);
-        if (usersRes.ok) {
-          const uData = await usersRes.json();
-          if (uData && Array.isArray(uData.users)) {
-            const staticData = getStaticSource();
-            const adminEmail = (staticData.ADMIN_CREDENTIALS.email || '').toLowerCase();
-            const serverUsers = uData.users.filter(u => u && u.email && u.email.toLowerCase() !== adminEmail);
-
-            serverUsers.forEach(su => {
-              const localIdx = this.users.findIndex(lu => lu.id === su.id || (lu.email && lu.email.toLowerCase() === su.email.toLowerCase()));
-              if (localIdx >= 0) {
-                this.users[localIdx] = Object.assign({}, this.users[localIdx], su);
-              } else {
-                this.users.push(su);
-              }
-            });
-            this.ensureAdminUser();
-            this.saveUsers();
-          }
-        }
-      } catch (err) {
-        console.warn('Erro ao sincronizar usuários do servidor:', err);
-      }
-
-      // 2. Sincroniza cotações do servidor
-      try {
-        const quotesRes = await fetch(`${baseUrl}/quotes.php`);
-        if (quotesRes.ok) {
-          const qData = await quotesRes.json();
-          if (qData && Array.isArray(qData.quotes)) {
-            qData.quotes.forEach(sq => {
-              const localIdx = this.quotes.findIndex(lq => lq.id === sq.id);
-              if (localIdx >= 0) {
-                this.quotes[localIdx] = Object.assign({}, this.quotes[localIdx], sq);
-              } else {
-                this.quotes.unshift(sq);
-              }
-            });
-            this.saveQuotes();
-          }
-        }
-      } catch (err) {
-        console.warn('Erro ao sincronizar cotações do servidor:', err);
-      }
-
-      // 3. Sincroniza mensagens do servidor
-      try {
-        const msgsRes = await fetch(`${baseUrl}/messages.php`);
-        if (msgsRes.ok) {
-          const mData = await msgsRes.json();
-          if (mData && Array.isArray(mData.messages)) {
-            mData.messages.forEach(sm => {
-              const localIdx = this.messages.findIndex(lm => lm.id === sm.id);
-              if (localIdx >= 0) {
-                this.messages[localIdx] = Object.assign({}, this.messages[localIdx], sm);
-              } else {
-                this.messages.push(sm);
-              }
-            });
-            this.saveMessages();
-          }
-        }
-      } catch (err) {
-        console.warn('Erro ao sincronizar mensagens do servidor:', err);
-      }
-
-      this.syncUsersFromQuotes();
-      this.notifyListeners();
-      return true;
-    } catch (e) {
-      this.serverOnline = false;
-      return false;
-    }
+    return this._syncPromise;
   }
 
   async checkServerHealth(targetUrl = null) {
-    const baseUrl = (targetUrl && targetUrl.trim())
-      ? targetUrl.trim().replace(/\/+$/, '')
+    const rawUrl = (targetUrl && targetUrl.trim())
+      ? targetUrl.trim()
       : this.serverConfig.getUrl();
+    const baseUrl = this.serverConfig.normalizeUrl(rawUrl);
 
     if (!baseUrl) {
       this.serverOnline = false;
-      return { ok: false, error: 'URL do servidor não configurada.' };
+      this.serverError = 'URL da API não configurada.';
+      return { ok: false, error: this.serverError };
     }
 
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 4000);
-      const res = await fetch(`${baseUrl}/health.php`, {
-        signal: controller.signal,
-        cache: 'no-store'
-      }).catch(err => {
-        throw new Error(err.name === 'AbortError' ? 'Tempo de resposta excedido (timeout 4s)' : (err.message || 'Falha de rede'));
-      });
-      clearTimeout(timeoutId);
-
-      if (!res.ok) {
-        this.serverOnline = false;
-        return { ok: false, status: res.status, error: `Servidor retornou status HTTP ${res.status}` };
+      let data;
+      try {
+        data = await this._fetchJson(`${baseUrl}/health`, {}, 5000);
+      } catch (e) {
+        data = await this._fetchJson(`${baseUrl}/health.php`, {}, 5000);
       }
 
-      const data = await res.json();
       this.serverOnline = true;
+      this.serverError = null;
+      this.serverDatabaseName = data.database || data.server || 'Cloudflare D1';
       this.serverLastSync = new Date().toISOString();
       return { ok: true, data };
     } catch (err) {
       this.serverOnline = false;
-      return { ok: false, error: err.message || 'Falha na conexão' };
+      this.serverError = err.message || 'Falha na conexão';
+      return { ok: false, error: this.serverError };
     }
   }
 
   async pushUserToServer(userData) {
-    if (!this.serverConfig.isEnabled()) return;
+    if (!this.serverConfig.isEnabled() || !userData) return false;
     const baseUrl = this.serverConfig.getUrl();
     try {
-      await fetch(`${baseUrl}/users.php`, {
+      const payload = Object.assign({}, userData);
+      delete payload._pendingSync;
+      await this._fetchJson(`${baseUrl}/users`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(userData)
-      });
+        body: JSON.stringify(payload)
+      }, 5000);
+      userData._pendingSync = false;
       this.serverOnline = true;
+      this.serverError = null;
+      this.saveUsers();
+      return true;
     } catch (e) {
-      console.warn('Servidor indisponível no momento, usuário armazenado localmente:', e);
+      this.serverOnline = false;
+      this.serverError = e.message;
+      console.warn('Servidor indisponível no momento, usuário salvo para sincronização:', e.message);
+      return false;
     }
   }
 
   async pushQuoteToServer(quoteData) {
-    if (!this.serverConfig.isEnabled()) return;
+    if (!this.serverConfig.isEnabled() || !quoteData) return false;
     const baseUrl = this.serverConfig.getUrl();
     try {
-      await fetch(`${baseUrl}/quotes.php`, {
+      const payload = Object.assign({}, quoteData);
+      delete payload._pendingSync;
+      await this._fetchJson(`${baseUrl}/quotes`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(quoteData)
-      });
+        body: JSON.stringify(payload)
+      }, 6000);
+      quoteData._pendingSync = false;
       this.serverOnline = true;
+      this.serverError = null;
+      this.saveQuotes();
+      return true;
     } catch (e) {
-      console.warn('Servidor indisponível no momento, cotação armazenada localmente:', e);
+      this.serverOnline = false;
+      this.serverError = e.message;
+      console.warn('Servidor indisponível no momento, cotação salva para sincronização:', e.message);
+      return false;
     }
   }
 
   async updateQuoteOnServer(quoteId, updates) {
-    // Sincronizar com Firebase (prioridade)
     if (window.FirebaseDB && window.FirebaseDB.isAvailable()) {
       window.FirebaseDB.updateQuote(quoteId, updates).catch(() => {});
     }
-    if (!this.serverConfig.isEnabled()) return;
+    if (!this.serverConfig.isEnabled()) return false;
     const baseUrl = this.serverConfig.getUrl();
     try {
-      await fetch(`${baseUrl}/quotes.php?id=${encodeURIComponent(quoteId)}`, {
+      await this._fetchJson(`${baseUrl}/quotes/${encodeURIComponent(quoteId)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updates)
-      });
+      }, 5000);
       this.serverOnline = true;
+      this.serverError = null;
+      return true;
     } catch (e) {
-      console.warn('Servidor indisponível no momento para atualizar cotação:', e);
+      console.warn('Erro ao atualizar cotação no servidor:', e.message);
+      return false;
     }
   }
 
   async updateUserOnServer(userId, updates) {
-    if (!this.serverConfig.isEnabled()) return;
+    if (!this.serverConfig.isEnabled()) return false;
     const baseUrl = this.serverConfig.getUrl();
     try {
-      await fetch(`${baseUrl}/users.php?id=${encodeURIComponent(userId)}`, {
+      await this._fetchJson(`${baseUrl}/users/${encodeURIComponent(userId)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updates)
-      });
+      }, 5000);
       this.serverOnline = true;
+      this.serverError = null;
+      return true;
     } catch (e) {
-      console.warn('Servidor indisponível no momento para atualizar usuário:', e);
+      console.warn('Erro ao atualizar usuário no servidor:', e.message);
+      return false;
     }
   }
 
   async deleteUserOnServer(userId) {
-    if (!this.serverConfig.isEnabled()) return;
+    if (!this.serverConfig.isEnabled()) return false;
     const baseUrl = this.serverConfig.getUrl();
     try {
-      await fetch(`${baseUrl}/users.php?id=${encodeURIComponent(userId)}`, {
+      await this._fetchJson(`${baseUrl}/users/${encodeURIComponent(userId)}`, {
         method: 'DELETE'
-      });
+      }, 5000);
       this.serverOnline = true;
+      return true;
     } catch (e) {
-      console.warn('Servidor indisponível no momento para excluir usuário:', e);
+      console.warn('Erro ao excluir usuário no servidor:', e.message);
+      return false;
     }
   }
 
   async deleteQuoteOnServer(quoteId) {
-    if (!this.serverConfig.isEnabled()) return;
+    if (!this.serverConfig.isEnabled()) return false;
     const baseUrl = this.serverConfig.getUrl();
     try {
-      await fetch(`${baseUrl}/quotes.php?id=${encodeURIComponent(quoteId)}`, {
+      await this._fetchJson(`${baseUrl}/quotes/${encodeURIComponent(quoteId)}`, {
         method: 'DELETE'
-      });
+      }, 5000);
       this.serverOnline = true;
+      return true;
     } catch (e) {
-      console.warn('Servidor indisponível no momento para excluir cotação:', e);
+      console.warn('Erro ao excluir cotação no servidor:', e.message);
+      return false;
     }
   }
 
   async pushMessageToServer(msgData) {
-    if (!this.serverConfig.isEnabled()) return;
+    if (!this.serverConfig.isEnabled() || !msgData) return false;
     const baseUrl = this.serverConfig.getUrl();
     try {
-      await fetch(`${baseUrl}/messages.php`, {
+      const payload = Object.assign({}, msgData);
+      delete payload._pendingSync;
+      await this._fetchJson(`${baseUrl}/messages`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(msgData)
-      });
+        body: JSON.stringify(payload)
+      }, 5000);
+      msgData._pendingSync = false;
       this.serverOnline = true;
+      this.saveMessages();
+      return true;
     } catch (e) {
-      console.warn('Servidor indisponível no momento para salvar mensagem:', e);
+      console.warn('Servidor indisponível no momento para salvar mensagem:', e.message);
+      return false;
     }
   }
 
@@ -1178,6 +1385,7 @@ class Store {
       throw new Error('Já existe uma conta cadastrada com este e-mail ou CPF/CNPJ.');
     }
 
+    const nowIso = new Date().toISOString();
     const newUser = {
       id: 'user_' + Date.now(),
       name: (userData.name || '').trim(),
@@ -1187,7 +1395,10 @@ class Store {
       company: (userData.company || '').trim(),
       cpfCnpj: (userData.cpfCnpj || '').trim(),
       role: 'client',
-      avatar: userData.avatar || `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(userData.name || 'Cliente')}`
+      avatar: userData.avatar || `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(userData.name || 'Cliente')}`,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      _pendingSync: true
     };
 
     this.users.push(newUser);
@@ -1195,7 +1406,7 @@ class Store {
     this.currentUser = newUser;
     this.saveCurrentUser();
     this.pushUserToServer(newUser);
-    // Sincronizar com Firebase
+    // Sincronizar com Firebase (apenas se habilitado)
     if (window.FirebaseDB && window.FirebaseDB.isAvailable()) {
       window.FirebaseDB.saveUser(newUser).catch(() => {});
     }
@@ -1327,6 +1538,7 @@ class Store {
     } else if (cleanEmail) {
       clientUser = this.users.find(u => u && u.email && u.email.toLowerCase() === cleanEmail);
       if (!clientUser) {
+        const nowUserIso = new Date().toISOString();
         clientUser = {
           id: 'user_cli_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
           name: cleanName,
@@ -1337,19 +1549,23 @@ class Store {
           password: 'cli' + Math.floor(1000 + Math.random() * 9000),
           role: 'client',
           avatar: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(cleanName)}`,
-          createdAt: new Date().toISOString()
+          createdAt: nowUserIso,
+          updatedAt: nowUserIso,
+          _pendingSync: true
         };
         this.users.push(clientUser);
         this.saveUsers();
       } else {
         if (!clientUser.phone && cleanPhone) {
           clientUser.phone = cleanPhone;
+          clientUser._pendingSync = true;
           this.saveUsers();
         }
       }
     }
 
     const clientId = clientUser ? clientUser.id : (this.currentUser ? this.currentUser.id : 'guest_' + Date.now());
+    const nowQuoteIso = new Date().toISOString();
 
     const newQuote = {
       id: quoteId,
@@ -1357,7 +1573,8 @@ class Store {
       clientName: cleanName,
       clientEmail: cleanEmail,
       clientPhone: cleanPhone,
-      createdAt: new Date().toISOString(),
+      createdAt: nowQuoteIso,
+      updatedAt: nowQuoteIso,
       modality: data.modality || 'rodoviario',
       dimensions: {
         length: parseFloat(data.length) || 0,
@@ -1376,9 +1593,10 @@ class Store {
       status: 'PENDIENTE_ANALISIS',
       deliveryStage: 'cotacao',
       proposal: null,
+      _pendingSync: true,
       history: [
         {
-          date: new Date().toISOString(),
+          date: nowQuoteIso,
           action: 'Solicitação criada',
           user: this.currentUser ? this.currentUser.name : 'Cliente',
           note: 'Cotação de envio sujeita a análise'
@@ -1390,9 +1608,10 @@ class Store {
     this.saveQuotes();
 
     if (clientUser) {
-      this.pushUserToServer(clientUser);
+      this.pushUserToServer(clientUser).then(() => this.pushQuoteToServer(newQuote));
+    } else {
+      this.pushQuoteToServer(newQuote);
     }
-    this.pushQuoteToServer(newQuote);
 
     // Sincronizar com Firebase em tempo real
     if (window.FirebaseDB && window.FirebaseDB.isAvailable()) {
@@ -1440,11 +1659,14 @@ class Store {
       note: `Proposta de frete emitida no valor de R$ ${quote.proposal.price.toFixed(2)}. Prazo: ${quote.proposal.estimatedTime}`
     });
 
+    quote.updatedAt = new Date().toISOString();
     this.saveQuotes();
     this.updateQuoteOnServer(quote.id, {
       status: quote.status,
+      deliveryStage: quote.deliveryStage,
       proposal: quote.proposal,
-      history: quote.history
+      history: quote.history,
+      updatedAt: quote.updatedAt
     });
 
     this.addNotification(
@@ -1474,11 +1696,16 @@ class Store {
       note: 'O cliente aceitou a proposta. Envio aguardando agendamento de coleta no remetente.'
     });
 
+    quote.updatedAt = new Date().toISOString();
     this.saveQuotes();
     this.updateQuoteOnServer(quote.id, {
       status: quote.status,
+      deliveryStage: quote.deliveryStage,
+      clientDecisionDate: quote.clientDecisionDate,
+      clientNotes: quote.clientNotes,
       proposal: quote.proposal,
-      history: quote.history
+      history: quote.history,
+      updatedAt: quote.updatedAt
     });
 
     this.addNotification(
@@ -1508,11 +1735,16 @@ class Store {
       note: reason ? `Motivo da recusa: ${reason}` : 'O cliente recusou a proposta comercial.'
     });
 
+    quote.updatedAt = new Date().toISOString();
     this.saveQuotes();
     this.updateQuoteOnServer(quote.id, {
       status: quote.status,
+      deliveryStage: quote.deliveryStage,
+      clientDecisionDate: quote.clientDecisionDate,
+      denialReason: quote.denialReason,
       proposal: quote.proposal,
-      history: quote.history
+      history: quote.history,
+      updatedAt: quote.updatedAt
     });
 
     this.addNotification(
@@ -1540,11 +1772,15 @@ class Store {
       note: `Solicitação de reanálise: "${feedbackNotes}"`
     });
 
+    quote.updatedAt = new Date().toISOString();
     this.saveQuotes();
     this.updateQuoteOnServer(quote.id, {
       status: quote.status,
+      deliveryStage: quote.deliveryStage,
+      reanalysisNotes: quote.reanalysisNotes,
       proposal: quote.proposal,
-      history: quote.history
+      history: quote.history,
+      updatedAt: quote.updatedAt
     });
 
     this.addNotification(
@@ -1590,11 +1826,15 @@ class Store {
       note: note || defaultNote
     });
 
+    quote.updatedAt = new Date().toISOString();
     this.saveQuotes();
     this.updateQuoteOnServer(quote.id, {
       status: quote.status,
+      deliveryStage: quote.deliveryStage,
+      completedAt: quote.completedAt || null,
       proposal: quote.proposal,
-      history: quote.history
+      history: quote.history,
+      updatedAt: quote.updatedAt
     });
 
     this.addNotification(
@@ -1699,6 +1939,7 @@ class Store {
     if (!user) throw new Error('Usuário não encontrado.');
     user.role = 'admin';
     this.saveUsers();
+    this.updateUserOnServer(userId, { role: 'admin' });
   }
 
   demoteToClient(userId) {
@@ -1710,6 +1951,7 @@ class Store {
     }
     user.role = 'client';
     this.saveUsers();
+    this.updateUserOnServer(userId, { role: 'client' });
   }
 
   getAllUsers() {
@@ -1738,6 +1980,7 @@ class Store {
     if (!user) throw new Error('Usuário não encontrado.');
     user.avatar = avatarBase64;
     this.saveUsers();
+    this.updateUserOnServer(userId, { avatar: avatarBase64 });
 
     if (this.currentUser && this.currentUser.id === userId) {
       this.currentUser.avatar = avatarBase64;
@@ -1783,7 +2026,8 @@ class Store {
       recipientId: recipientId || 'user_admin_top10',
       text: text.trim(),
       timestamp: new Date().toISOString(),
-      read: false
+      read: false,
+      _pendingSync: true
     };
 
     this.messages.push(msg);
@@ -1810,6 +2054,14 @@ class Store {
     });
     if (changed) {
       this.saveMessages();
+      if (this.serverConfig.isEnabled()) {
+        const baseUrl = this.serverConfig.getUrl();
+        fetch(`${baseUrl}/messages/read`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ recipientId, senderId })
+        }).catch(() => {});
+      }
     }
   }
 
@@ -1824,7 +2076,7 @@ class Store {
   getConversationsForAdmin() {
     const staticData = getStaticSource();
     const adminEmail = (staticData.ADMIN_CREDENTIALS.email || '').toLowerCase();
-    const clients = this.users.filter(u => u.role !== 'admin' && u.email.toLowerCase() !== adminEmail);
+    const clients = this.users.filter(u => u && u.role !== 'admin' && (u.email || '').toLowerCase() !== adminEmail);
     const adminId = 'user_admin_top10';
 
     return clients.map(client => {
@@ -1850,6 +2102,7 @@ class Store {
    */
   async initFirebase() {
     if (typeof window.FirebaseDB === 'undefined') return false;
+    if (!window.FIREBASE_CONFIG || window.FIREBASE_CONFIG.enabled !== true) return false;
 
     const ok = window.FirebaseDB.init();
     if (!ok) return false;

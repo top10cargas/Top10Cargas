@@ -3,6 +3,88 @@ require_once __DIR__ . '/config.php';
 
 $method = $_SERVER['REQUEST_METHOD'];
 $input = getJsonInput();
+$pdo = getPdoConnection();
+
+if ($pdo) {
+    global $ADMIN_CREDENTIALS;
+    $adminEmail = strtolower($ADMIN_CREDENTIALS['email']);
+
+    if ($method === 'GET') {
+        $id = $_GET['id'] ?? null;
+        if ($id) {
+            $stmt = $pdo->prepare('SELECT * FROM users WHERE id = ? LIMIT 1');
+            $stmt->execute([$id]);
+            $row = $stmt->fetch();
+            if (!$row) sendResponse(['error' => 'Usuário não encontrado.'], 404);
+            sendResponse(['success' => true, 'user' => mapUserRow($row)]);
+        }
+
+        $role = $_GET['role'] ?? null;
+        $search = strtolower(trim($_GET['search'] ?? ''));
+        $stmt = $pdo->prepare('SELECT * FROM users WHERE LOWER(email) != ? ORDER BY created_at DESC');
+        $stmt->execute([$adminEmail]);
+        $list = array_map('mapUserRow', $stmt->fetchAll());
+
+        if ($role) {
+            $list = array_values(array_filter($list, fn($u) => $u['role'] === $role));
+        }
+        if ($search) {
+            $list = array_values(array_filter($list, function($u) use ($search) {
+                return strpos(strtolower($u['name']), $search) !== false
+                    || strpos(strtolower($u['email']), $search) !== false
+                    || strpos(strtolower($u['phone']), $search) !== false;
+            }));
+        }
+        sendResponse(['success' => true, 'total' => count($list), 'users' => $list]);
+    }
+
+    if ($method === 'POST') {
+        $email = trim(strtolower($input['email'] ?? ''));
+        if (empty($email)) sendResponse(['error' => 'Informe o e-mail do usuário.'], 400);
+        if ($email === $adminEmail) sendResponse(['success' => true, 'ignoredAdmin' => true]);
+        $res = upsertUserMySql($pdo, $input, $adminEmail);
+        sendResponse(['success' => true, 'user' => $res['user'], 'created' => $res['created'], 'updated' => $res['updated']], $res['created'] ? 201 : 200);
+    }
+
+    if ($method === 'PUT') {
+        $id = $_GET['id'] ?? $input['id'] ?? '';
+        if (empty($id)) sendResponse(['error' => 'ID do usuário não fornecido.'], 400);
+
+        $stmt = $pdo->prepare('SELECT * FROM users WHERE id = ? LIMIT 1');
+        $stmt->execute([$id]);
+        $existing = $stmt->fetch();
+        if (!$existing) sendResponse(['error' => 'Usuário não encontrado.'], 404);
+
+        $nextName = isset($input['name']) ? trim($input['name']) : $existing['name'];
+        $nextPass = $existing['password'];
+        if (isset($input['password'])) {
+            $p = trim($input['password']);
+            if (strlen($p) < 4) sendResponse(['error' => 'A senha deve ter pelo menos 4 caracteres.'], 400);
+            $nextPass = $p;
+        }
+        $nextRole = $input['role'] ?? $existing['role'];
+        $nextPhone = isset($input['phone']) ? trim($input['phone']) : $existing['phone'];
+        $nextAvatar = isset($input['avatar']) ? $input['avatar'] : $existing['avatar'];
+
+        $upd = $pdo->prepare('UPDATE users SET name=?, password=?, role=?, phone=?, avatar=?, updated_at=? WHERE id=?');
+        $upd->execute([$nextName, $nextPass, $nextRole, $nextPhone, $nextAvatar, date('c'), $id]);
+
+        $stmt->execute([$id]);
+        sendResponse(['success' => true, 'user' => mapUserRow($stmt->fetch())]);
+    }
+
+    if ($method === 'DELETE') {
+        $id = $_GET['id'] ?? '';
+        if (empty($id)) sendResponse(['error' => 'ID do usuário não fornecido.'], 400);
+        $del = $pdo->prepare('DELETE FROM users WHERE id = ?');
+        $del->execute([$id]);
+        if ($del->rowCount() === 0) sendResponse(['error' => 'Usuário não encontrado.'], 404);
+        sendResponse(['success' => true, 'message' => 'Usuário excluído com sucesso.']);
+    }
+
+    sendResponse(['error' => 'Método HTTP não suportado.'], 405);
+}
+
 $users = readJsonFile(USERS_FILE, []);
 
 // ----------------------------------------------------

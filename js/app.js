@@ -57,31 +57,27 @@ class App {
         this.requestNotificationPermission();
       }, { once: true });
 
-      // Inicializar Firebase após primeiro render (não bloqueia o carregamento da página)
-      if (window.logixStore && typeof window.logixStore.initFirebase === 'function') {
+      // Sincronizar com Cloudflare D1 / Servidor após primeiro render
+      if (window.logixStore && typeof window.logixStore.syncWithServer === 'function') {
+        window.logixStore.syncWithServer().then((synced) => {
+          if (synced) {
+            this.render();
+          } else if (this.currentView === 'admin_dashboard') {
+            this.renderAdminDashboard();
+          }
+        }).catch(() => {});
+      }
+
+      // Inicializar Firebase apenas se explicitamente habilitado
+      if (window.FIREBASE_CONFIG && window.FIREBASE_CONFIG.enabled === true && window.logixStore && typeof window.logixStore.initFirebase === 'function') {
         window.logixStore.initFirebase().then((firebaseOk) => {
           if (firebaseOk) {
-            // Firebase conectado: registrar callback para re-renderizar quando houver mudanças
-            if (window.FirebaseDB && window.FirebaseDB.isAvailable()) {
-              window.FirebaseDB.listenForChanges((event) => {
-                window.logixStore._handleFirebaseChange(event);
-                // Re-renderizar painel admin se estiver logado como admin
-                const cu = window.logixStore.currentUser;
-                if (cu && cu.role === 'admin') {
-                  this.renderAdminDashboard();
-                }
-              });
-            }
-            // Re-renderizar painel admin com dados atualizados do Firebase
             const cu = window.logixStore.currentUser;
             if (cu && cu.role === 'admin') {
               this.renderAdminDashboard();
             }
-            console.info('[App] ✅ Firebase inicializado e painel atualizado.');
           }
-        }).catch((err) => {
-          console.warn('[App] Firebase não disponível, operando em modo offline:', err);
-        });
+        }).catch(() => {});
       }
     };
 
@@ -91,117 +87,76 @@ class App {
       runSetup();
     }
 
-      // Escuta em tempo real quando qualquer aba ou cliente submeter uma nova cotação ou cadastrar usuário
-      window.addEventListener('storage', (event) => {
-        if (event.key === 'logixbrasil_quotes' && event.newValue) {
-          try {
-            const parsed = JSON.parse(event.newValue);
-            if (Array.isArray(parsed)) {
-              const hadFewer = parsed.length > window.logixStore.quotes.length;
-              window.logixStore.quotes = parsed;
-              window.logixStore.syncUsersFromQuotes();
-              if (this.currentView === 'admin_dashboard') {
-                this.renderAdminDashboard();
-              }
-              if (hadFewer && window.logixStore.currentUser?.role === 'admin') {
-                const newest = parsed[0];
-                this.playNotificationChime();
-                this.triggerDesktopNotification(
-                  `📦 Nova Cotação Recebida (${newest?.id || ''})`,
-                  `${newest?.clientName || 'Cliente'} enviou cotação de frete. Destino: ${newest?.destination || ''}.`
-                );
-                this.showToast(`📦 Nova cotação ${newest?.id || ''} recebida! Notificação despachada aos telefones dos administradores.`, 'success');
+    // Escuta em tempo real entre abas do mesmo navegador
+    window.addEventListener('storage', (event) => {
+      if (event.key === 'logixbrasil_quotes' && event.newValue) {
+        try {
+          const parsed = JSON.parse(event.newValue);
+          if (Array.isArray(parsed)) {
+            const hadFewer = parsed.length > window.logixStore.quotes.length;
+            window.logixStore.quotes = parsed;
+            window.logixStore.syncUsersFromQuotes();
+            if (this.currentView === 'admin_dashboard') {
+              this.renderAdminDashboard();
+            }
+            if (hadFewer && window.logixStore.currentUser?.role === 'admin') {
+              const newest = parsed[0];
+              this.playNotificationChime();
+              this.triggerDesktopNotification(
+                `📦 Nova Cotação Recebida (${newest?.id || ''})`,
+                `${newest?.clientName || 'Cliente'} enviou cotação de frete. Destino: ${newest?.destination || ''}.`
+              );
+              this.showToast(`📦 Nova cotação ${newest?.id || ''} recebida!`, 'success');
+            }
+          }
+        } catch (e) { /* ignorar */ }
+      } else if (event.key === 'logixbrasil_users' && event.newValue) {
+        try {
+          const parsed = JSON.parse(event.newValue);
+          if (Array.isArray(parsed)) {
+            window.logixStore.users = parsed;
+            if (this.currentView === 'admin_dashboard') {
+              this.renderAdminDashboard();
+              if (this.currentAdminTab === 'users') {
+                this.renderUsersManagement();
               }
             }
-          } catch (e) { /* ignorar */ }
-        } else if (event.key === 'logixbrasil_users' && event.newValue) {
-          try {
-            const parsed = JSON.parse(event.newValue);
-            if (Array.isArray(parsed)) {
-              window.logixStore.users = parsed;
-              if (this.currentView === 'admin_dashboard') {
-                this.renderAdminDashboard();
-                if (this.currentAdminTab === 'users') {
-                  this.renderUsersManagement();
-                }
-              }
-            }
-          } catch (e) { /* ignorar */ }
+          }
+        } catch (e) { /* ignorar */ }
+      }
+    });
+
+    // Sincronização periódica em tempo real com Cloudflare D1 / Servidor
+    let pollTick = 0;
+    setInterval(async () => {
+      pollTick++;
+      const cu = window.logixStore.currentUser;
+      if (!cu || !window.logixStore.serverConfig?.isEnabled()) return;
+
+      const isAdminView = this.currentView === 'admin_dashboard' && cu.role === 'admin';
+      const isClientView = this.currentView === 'client_dashboard' && cu.role !== 'admin';
+
+      // Admin sincroniza a cada 8s; Cliente a cada 16s
+      if (!isAdminView && !(isClientView && pollTick % 2 === 0)) return;
+
+      const prevQuoteIds = new Set((window.logixStore.quotes || []).map(q => q.id));
+      const synced = await window.logixStore.syncWithServer().catch(() => false);
+      if (synced && isAdminView) {
+        const newQuotes = (window.logixStore.quotes || []).filter(q => q && q.id && !prevQuoteIds.has(q.id));
+        if (newQuotes.length > 0) {
+          const newest = newQuotes[0];
+          this.playNotificationChime();
+          this.triggerDesktopNotification(
+            `📦 Nova Solicitação (${newest.id})`,
+            `${newest.clientName || 'Cliente'} enviou uma cotação para ${newest.destination || ''}.`
+          );
+          this.showToast(`📦 ${newQuotes.length} nova(s) solicitação(ões) recebida(s) via Cloudflare!`, 'success');
         }
-      });
-
-      // Auto-atualização do painel admin frequente (a cada 5 segundos)
-      // (sincroniza cotações e usuários instantaneamente quando outras abas ou clientes enviam dados)
-      let serverSyncTick = 0;
-      setInterval(() => {
-        if (this.currentView === 'admin_dashboard' && window.logixStore.currentUser?.role === 'admin') {
-          serverSyncTick++;
-          // Sincroniza com servidor central a cada 10 segundos
-          if (serverSyncTick % 2 === 0 && window.logixStore.serverConfig && window.logixStore.serverConfig.isEnabled()) {
-            window.logixStore.syncWithServer().then(synced => {
-              if (synced) {
-                this.renderAdminDashboard();
-              }
-            }).catch(() => {});
-          }
-
-          const savedQuotes = localStorage.getItem('logixbrasil_quotes');
-          const savedUsers = localStorage.getItem('logixbrasil_users');
-          const savedNotifs = localStorage.getItem('logixbrasil_notifications');
-          const savedMsgs = localStorage.getItem('top10cargas_messages');
-
-          let changed = false;
-          if (savedQuotes) {
-            try {
-              const parsed = JSON.parse(savedQuotes);
-              if (JSON.stringify(parsed) !== JSON.stringify(window.logixStore.quotes)) {
-                const hadFewer = parsed.length > window.logixStore.quotes.length;
-                window.logixStore.quotes = parsed;
-                window.logixStore.syncUsersFromQuotes();
-                changed = true;
-                if (hadFewer) {
-                  this.playNotificationChime();
-                  this.triggerDesktopNotification(
-                    '📦 Nova Cotação Recebida!',
-                    'Um novo frete foi solicitado e o alerta telefônico foi registrado.'
-                  );
-                  this.showToast('📦 Nova solicitação de frete recebida! Notificação despachada aos administradores.', 'success');
-                }
-              }
-            } catch (e) { /* ignorar */ }
-          }
-          if (savedUsers) {
-            try {
-              const parsed = JSON.parse(savedUsers);
-              if (JSON.stringify(parsed) !== JSON.stringify(window.logixStore.users)) {
-                window.logixStore.users = parsed;
-                changed = true;
-              }
-            } catch (e) { /* ignorar */ }
-          }
-          if (savedNotifs) {
-            try {
-              const parsed = JSON.parse(savedNotifs);
-              if (JSON.stringify(parsed) !== JSON.stringify(window.logixStore.notifications)) {
-                window.logixStore.notifications = parsed;
-                changed = true;
-              }
-            } catch (e) { /* ignorar */ }
-          }
-          if (savedMsgs) {
-            try {
-              const parsed = JSON.parse(savedMsgs);
-              if (JSON.stringify(parsed) !== JSON.stringify(window.logixStore.messages)) {
-                window.logixStore.messages = parsed;
-                changed = true;
-              }
-            } catch (e) { /* ignorar */ }
-          }
-          if (changed) {
-            this.renderAdminDashboard();
-          }
-        }
-      }, 5000);
+        this.renderAdminDashboard();
+      } else if (synced && isClientView) {
+        this.renderClientDashboard();
+      }
+    }, 8000);
 
     // Inicia a visualização respeitando a sessão ativa do usuário (sem forçar logout)
     this.navigateTo('landing');
@@ -865,7 +820,7 @@ class App {
                 Trajeto: <strong>${this.escapeHtml(q.origin)}</strong> ➔ <strong>${this.escapeHtml(q.destination)}</strong>
               </p>
               <p class="text-xs text-emerald-700 font-bold">
-                Valor Fechado: ${this.formatCurrencyBRL(q.proposal.price)} | ${q.packageCount} volume(s) (${q.weight} kg)
+                Valor Fechado: ${q.proposal ? this.formatCurrencyBRL(q.proposal.price) : 'A combinar'} | ${q.packageCount} volume(s) (${q.weight} kg)
               </p>
             </div>
           </div>
@@ -927,18 +882,33 @@ class App {
       }
     }
 
-    // Atualização do indicador de status da conexão com o Servidor Próprio
+    // Atualização do indicador de status da conexão com o Cloudflare D1 / Servidor
     const serverDot = document.getElementById('admin-server-status-dot');
     if (serverDot) {
       if (window.logixStore.serverOnline) {
         serverDot.className = 'w-2 h-2 rounded-full bg-emerald-500 animate-pulse';
-        serverDot.title = 'Servidor Próprio Conectado';
+        serverDot.title = `${window.logixStore.serverDatabaseName || 'Cloudflare D1'} Conectado`;
       } else if (!window.logixStore.serverConfig.isEnabled()) {
         serverDot.className = 'w-2 h-2 rounded-full bg-slate-400';
-        serverDot.title = 'Sincronização com Servidor Desativada';
+        serverDot.title = 'Sincronização Desativada';
       } else {
-        serverDot.className = 'w-2 h-2 rounded-full bg-amber-400';
-        serverDot.title = 'Servidor Offline ou Inacessível';
+        serverDot.className = 'w-2 h-2 rounded-full bg-rose-500 animate-pulse';
+        serverDot.title = window.logixStore.serverError || 'Cloudflare DB Offline ou Inacessível';
+      }
+    }
+
+    const dbBanner = document.getElementById('admin-db-warning-banner');
+    const dbBannerMsg = document.getElementById('admin-db-warning-message');
+    if (dbBanner) {
+      if (!window.logixStore.serverOnline && window.logixStore.serverConfig.isEnabled()) {
+        dbBanner.classList.remove('hidden');
+        if (dbBannerMsg) {
+          const url = window.logixStore.serverConfig.getUrl();
+          const errDetail = window.logixStore.serverError ? ` (${window.logixStore.serverError})` : '';
+          dbBannerMsg.textContent = `Não foi possível sincronizar com a API (${url})${errDetail}. Sem essa conexão, você verá apenas dados locais deste dispositivo.`;
+        }
+      } else {
+        dbBanner.classList.add('hidden');
       }
     }
   }
@@ -1154,6 +1124,45 @@ class App {
     this.createIcons();
   }
 
+  // --- COMPRESSÃO DE IMAGENS (Evita exceder limite de 1MB do D1 / localStorage) ---
+  compressImageToDataUrl(file, maxSizePx = 800, quality = 0.72) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('Falha ao ler arquivo'));
+      reader.onload = (event) => {
+        const rawDataUrl = event.target.result;
+        const img = new Image();
+        img.onerror = () => resolve(rawDataUrl);
+        img.onload = () => {
+          let { width, height } = img;
+          if (width > maxSizePx || height > maxSizePx) {
+            if (width >= height) {
+              height = Math.round((height * maxSizePx) / width);
+              width = maxSizePx;
+            } else {
+              width = Math.round((width * maxSizePx) / height);
+              height = maxSizePx;
+            }
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return resolve(rawDataUrl);
+          ctx.drawImage(img, 0, 0, width, height);
+          try {
+            const compressed = canvas.toDataURL('image/jpeg', quality);
+            resolve(compressed.length < rawDataUrl.length ? compressed : rawDataUrl);
+          } catch {
+            resolve(rawDataUrl);
+          }
+        };
+        img.src = rawDataUrl;
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
   // --- UPLOAD DE IMAGEM DA CAIXA ---
   handleImageSelected(e) {
     const file = e.target.files[0];
@@ -1164,17 +1173,17 @@ class App {
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      this.currentUploadedImage = event.target.result;
+    this.compressImageToDataUrl(file, 800, 0.72).then((dataUrl) => {
+      this.currentUploadedImage = dataUrl;
       const preview = document.getElementById('quote-image-preview');
       const container = document.getElementById('quote-image-preview-container');
       if (preview && container) {
         preview.src = this.currentUploadedImage;
         container.classList.remove('hidden');
       }
-    };
-    reader.readAsDataURL(file);
+    }).catch(() => {
+      this.showToast('Erro ao processar imagem da embalagem.', 'error');
+    });
   }
 
   removeSelectedImage() {
@@ -1758,13 +1767,24 @@ class App {
     this.createIcons();
   }
 
-  handleLoginSubmit(e) {
+  async handleLoginSubmit(e) {
     e.preventDefault();
     const identifier = document.getElementById('login-email').value.trim();
     const pass = document.getElementById('login-password').value;
 
     try {
-      const user = window.logixStore.login(identifier, pass);
+      let user;
+      try {
+        user = window.logixStore.login(identifier, pass);
+      } catch (firstErr) {
+        // Se a conta não estiver no cache local deste dispositivo, sincroniza com a Cloudflare antes de falhar
+        if (window.logixStore.serverConfig?.isEnabled()) {
+          await window.logixStore.syncWithServer().catch(() => false);
+          user = window.logixStore.login(identifier, pass);
+        } else {
+          throw firstErr;
+        }
+      }
       this.closeAuthModal();
       this.showToast(`Bem-vindo de volta, ${user.name}!`, 'success');
       if (user.role === 'admin') {
@@ -1878,20 +1898,20 @@ class App {
     if (contentPhones) contentPhones.classList.toggle('hidden', tab !== 'phones');
 
     if (tab === 'users') {
-      // Re-sincroniza usuários do localStorage antes de renderizar
-      const savedUsers = localStorage.getItem('logixbrasil_users');
-      if (savedUsers) {
-        try { window.logixStore.users = JSON.parse(savedUsers); } catch (e) { /* ignorar */ }
-      }
       this.renderUsersManagement();
+      window.logixStore.syncWithServer().then(synced => {
+        if (synced && this.currentAdminTab === 'users') {
+          this.renderUsersManagement();
+        }
+      }).catch(() => {});
     }
     if (tab === 'pending' || tab === 'active' || tab === 'history') {
-      // Re-sincroniza cotações do localStorage ao trocar de aba
-      const savedQuotes = localStorage.getItem('logixbrasil_quotes');
-      if (savedQuotes) {
-        try { window.logixStore.quotes = JSON.parse(savedQuotes); } catch (e) { /* ignorar */ }
-      }
       this.renderAdminDashboard();
+      window.logixStore.syncWithServer().then(synced => {
+        if (synced && this.currentView === 'admin_dashboard') {
+          this.renderAdminDashboard();
+        }
+      }).catch(() => {});
     }
     if (tab === 'financial') this.renderFinancialReport();
     if (tab === 'chat') this.renderAdminChat();
@@ -2094,40 +2114,25 @@ class App {
 
   // --- ATUALIZAÇÃO MANUAL DOS DADOS DO PAINEL ADMIN ---
   async refreshAdminData(silent = false) {
-    // Sincroniza do servidor central se estiver configurado
+    let synced = false;
     if (window.logixStore.serverConfig && window.logixStore.serverConfig.isEnabled()) {
       try {
-        await window.logixStore.syncWithServer();
-      } catch (e) { /* fallback local */ }
+        synced = await window.logixStore.syncWithServer();
+      } catch (e) {
+        synced = false;
+      }
     }
 
-    // Recarrega cotações, usuários e notificações do localStorage
-    // (útil quando clientes enviaram cotações em outra aba ou dispositivo)
-    const savedQuotes = localStorage.getItem('logixbrasil_quotes');
-    if (savedQuotes) {
-      try { window.logixStore.quotes = JSON.parse(savedQuotes); } catch (e) { /* ignorar */ }
-    }
-    const savedUsers = localStorage.getItem('logixbrasil_users');
-    if (savedUsers) {
-      try { window.logixStore.users = JSON.parse(savedUsers); } catch (e) { /* ignorar */ }
-    }
     window.logixStore.syncUsersFromQuotes();
-    const savedNotifs = localStorage.getItem('logixbrasil_notifications');
-    if (savedNotifs) {
-      try { window.logixStore.notifications = JSON.parse(savedNotifs); } catch (e) { /* ignorar */ }
-    }
-    const savedMsgs = localStorage.getItem('top10cargas_messages');
-    if (savedMsgs) {
-      try { window.logixStore.messages = JSON.parse(savedMsgs); } catch (e) { /* ignorar */ }
-    }
-    const savedPhoneAlerts = localStorage.getItem('top10cargas_phone_alerts');
-    if (savedPhoneAlerts) {
-      try { window.logixStore.phoneAlerts = JSON.parse(savedPhoneAlerts); } catch (e) { /* ignorar */ }
-    }
     this.renderAdminDashboard();
     if (!silent) {
-      const serverMsg = window.logixStore.serverOnline ? ' (sincronizado com o servidor central)' : '';
-      this.showToast(`Dados atualizados com sucesso!${serverMsg}`, 'success');
+      if (synced) {
+        const dbName = window.logixStore.serverDatabaseName || 'Cloudflare D1';
+        this.showToast(`Dados atualizados com sucesso! (${dbName} sincronizado)`, 'success');
+      } else {
+        const err = window.logixStore.serverError ? ` (${window.logixStore.serverError})` : '';
+        this.showToast(`Exibindo dados locais. Banco Cloudflare offline/não configurado${err}.`, 'warning');
+      }
     }
   }
 
@@ -2163,6 +2168,8 @@ class App {
     }
 
     container.innerHTML = users.map(u => {
+      const displayName = u.name || u.email || 'Cliente';
+      const initialChar = displayName.charAt(0).toUpperCase();
       const userQuotes = window.logixStore.getQuotesForUser(u);
       const pendingCount = userQuotes.filter(q => q.status === 'PENDIENTE_ANALISIS' || q.status === 'REANALISIS_SOLICITADO').length;
       const acceptedCount = userQuotes.filter(q => q.status === 'ACEPTADA' || q.status === 'COMPLETADO').length;
@@ -2172,15 +2179,15 @@ class App {
           <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
             <div class="flex items-center gap-3">
               ${u.avatar ? `
-                <img src="${u.avatar}" alt="${this.escapeHtml(u.name)}" class="w-11 h-11 rounded-xl object-cover border border-stone-300 shadow-xs flex-shrink-0">
+                <img src="${u.avatar}" alt="${this.escapeHtml(displayName)}" class="w-11 h-11 rounded-xl object-cover border border-stone-300 shadow-xs flex-shrink-0">
               ` : `
                 <div class="w-11 h-11 rounded-xl ${u.role === 'admin' ? 'bg-yellowbrand-400 text-wine-950' : 'bg-wine-100 text-wine-900'} flex items-center justify-center font-bold text-base flex-shrink-0">
-                  ${u.name.charAt(0).toUpperCase()}
+                  ${initialChar}
                 </div>
               `}
               <div>
                 <div class="flex items-center gap-2 flex-wrap">
-                  <p class="font-bold text-slate-900 text-sm">${this.escapeHtml(u.name)}</p>
+                  <p class="font-bold text-slate-900 text-sm">${this.escapeHtml(displayName)}</p>
                   <span class="text-[10px] font-bold px-2 py-0.5 rounded-full ${u.role === 'admin' ? 'bg-yellowbrand-200 text-wine-950' : 'bg-slate-200 text-slate-700'}">${u.role === 'admin' ? 'Administrador' : 'Cliente'}</span>
                   ${userQuotes.length > 0 ? `
                     <span class="text-[10px] font-bold px-2 py-0.5 rounded-full ${pendingCount > 0 ? 'bg-amber-100 text-amber-900 border border-amber-300' : 'bg-emerald-100 text-emerald-800'}">
@@ -2196,7 +2203,7 @@ class App {
                   ${u.company ? ` • ${this.escapeHtml(u.company)}` : ''}
                 </p>
                 <div class="flex items-center gap-2 mt-1 text-[11px] text-slate-500 flex-wrap">
-                  <span class="text-slate-400 text-[10px]">Senha: <code class="bg-white px-1.5 py-0.5 rounded border border-slate-200 text-slate-700 font-mono text-[10px]">${this.escapeHtml(u.password)}</code></span>
+                  <span class="text-slate-400 text-[10px]">Senha: <code class="bg-white px-1.5 py-0.5 rounded border border-slate-200 text-slate-700 font-mono text-[10px]">${u.password ? this.escapeHtml(u.password) : '••••••'}</code></span>
                   ${u.cpfCnpj ? `<span class="text-[10px] text-slate-400">CPF/CNPJ: ${this.escapeHtml(u.cpfCnpj)}</span>` : ''}
                   ${u.createdAt ? `<span class="text-[10px] text-stone-400">• Cadastro: ${this.formatDate(u.createdAt)}</span>` : ''}
                 </div>
@@ -2220,7 +2227,7 @@ class App {
                   <i data-lucide="shield-minus" class="w-3.5 h-3.5"></i> Cliente
                 </button>
               `}
-              <button onclick="app.openEditPasswordModal('${u.id}', '${this.escapeHtml(u.name)}')" class="px-2.5 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-xs font-bold rounded-lg flex items-center gap-1 transition" title="Editar senha desta conta">
+              <button onclick="app.openEditPasswordModal('${u.id}', '${this.escapeHtml(displayName)}')" class="px-2.5 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-xs font-bold rounded-lg flex items-center gap-1 transition" title="Editar senha desta conta">
                 <i data-lucide="key" class="w-3.5 h-3.5"></i> Senha
               </button>
               <button onclick="app.actionDeleteUser('${u.id}')" class="p-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg transition" title="Excluir Conta Permanentemente">
@@ -2882,14 +2889,13 @@ class App {
     const user = window.logixStore.currentUser;
     if (!user) return;
 
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const base64 = event.target.result;
+    this.compressImageToDataUrl(file, 256, 0.75).then((base64) => {
       window.logixStore.updateUserAvatar(user.id, base64);
       this.showToast('Foto de perfil atualizada com sucesso!', 'success');
       this.render();
-    };
-    reader.readAsDataURL(file);
+    }).catch(() => {
+      this.showToast('Erro ao processar foto de perfil.', 'error');
+    });
   }
 
   handleRegisterAvatarSelected(e) {
@@ -2899,9 +2905,8 @@ class App {
       alert('Por favor, selecione uma imagem válida.');
       return;
     }
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      this.currentRegisterAvatar = event.target.result;
+    this.compressImageToDataUrl(file, 256, 0.75).then((dataUrl) => {
+      this.currentRegisterAvatar = dataUrl;
       const previewImg = document.getElementById('reg-avatar-preview');
       const placeholder = document.getElementById('reg-avatar-placeholder');
       const removeBtn = document.getElementById('reg-avatar-remove-btn');
@@ -2911,8 +2916,7 @@ class App {
         placeholder.classList.add('hidden');
         removeBtn?.classList.remove('hidden');
       }
-    };
-    reader.readAsDataURL(file);
+    }).catch(() => {});
   }
 
   removeRegisterAvatar() {
@@ -3513,6 +3517,8 @@ class App {
   async testServerConnection(showAlert = true) {
     const badge = document.getElementById('server-modal-status-badge');
     const statsInfo = document.getElementById('server-modal-stats-info');
+    const errorBox = document.getElementById('server-modal-error-box');
+    const errorText = document.getElementById('server-modal-error-text');
     const testBtn = document.getElementById('btn-test-server-connection');
     const urlInput = document.getElementById('server-config-url-input');
     const targetUrl = urlInput ? urlInput.value.trim() : window.logixStore.serverConfig.getUrl();
@@ -3521,6 +3527,7 @@ class App {
       badge.className = 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-100 text-amber-900 border border-amber-300';
       badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span> Verificando conexão...';
     }
+    if (errorBox) errorBox.classList.add('hidden');
     if (testBtn) {
       testBtn.disabled = true;
       testBtn.classList.add('opacity-70');
@@ -3531,7 +3538,7 @@ class App {
       if (res && res.ok && res.data) {
         if (badge) {
           badge.className = 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-900 border border-emerald-300';
-          badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-emerald-500"></span> 🟢 Servidor Online & Conectado';
+          badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-emerald-500"></span> 🟢 Cloudflare DB Online';
         }
         if (statsInfo) {
           statsInfo.classList.remove('hidden');
@@ -3540,7 +3547,7 @@ class App {
           const quotesCountEl = document.getElementById('server-modal-quotes-count');
           const lastSyncEl = document.getElementById('server-modal-last-sync');
 
-          if (serverNameEl) serverNameEl.textContent = res.data.server || 'Top10 Cargas API';
+          if (serverNameEl) serverNameEl.textContent = res.data.database || res.data.server || 'Cloudflare D1';
           if (usersCountEl) usersCountEl.textContent = res.data.stats?.users_count ?? 0;
           if (quotesCountEl) quotesCountEl.textContent = res.data.stats?.quotes_count ?? 0;
           if (lastSyncEl) {
@@ -3551,10 +3558,10 @@ class App {
         const serverDot = document.getElementById('admin-server-status-dot');
         if (serverDot) {
           serverDot.className = 'w-2 h-2 rounded-full bg-emerald-500 animate-pulse';
-          serverDot.title = 'Servidor Próprio Conectado';
+          serverDot.title = `${res.data.database || 'Cloudflare D1'} Conectado`;
         }
         if (showAlert) {
-          this.showToast('✅ Conexão com o servidor estabelecida com sucesso!', 'success');
+          this.showToast('✅ Conexão com o banco Cloudflare estabelecida com sucesso!', 'success');
         }
         return { ok: true, data: res.data };
       } else {
@@ -3563,22 +3570,20 @@ class App {
     } catch (err) {
       if (badge) {
         badge.className = 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-rose-100 text-rose-900 border border-rose-300';
-        badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-rose-500"></span> 🔴 Servidor Inacessível';
+        badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-rose-500"></span> 🔴 API Inacessível';
       }
-      if (statsInfo) {
-        statsInfo.classList.remove('hidden');
-        statsInfo.innerHTML = `
-          <p class="text-rose-600 font-semibold">⚠️ ${this.escapeHtml(err.message || 'Falha ao conectar com o servidor.')}</p>
-          <p class="text-[11px] text-stone-500">O sistema continua funcionando em modo offline local (LocalStorage). Seus dados não foram perdidos.</p>
-        `;
+      if (statsInfo) statsInfo.classList.add('hidden');
+      if (errorBox && errorText) {
+        errorText.textContent = err.message || 'Falha ao conectar com a API Cloudflare.';
+        errorBox.classList.remove('hidden');
       }
       const serverDot = document.getElementById('admin-server-status-dot');
       if (serverDot) {
-        serverDot.className = 'w-2 h-2 rounded-full bg-amber-400';
-        serverDot.title = 'Servidor Inacessível';
+        serverDot.className = 'w-2 h-2 rounded-full bg-rose-500';
+        serverDot.title = 'Cloudflare DB Inacessível';
       }
       if (showAlert) {
-        this.showToast('Não foi possível conectar ao servidor: ' + (err.message || 'Verifique a URL.'), 'error');
+        this.showToast('Não foi possível conectar ao banco Cloudflare: ' + (err.message || 'Verifique a URL.'), 'error');
       }
       return { ok: false, error: err.message };
     } finally {
