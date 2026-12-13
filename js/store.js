@@ -37,6 +37,13 @@ const SERVER_CONFIG = {
     return clean;
   },
   getUrl() {
+    if (typeof window !== 'undefined' && window.location && window.location.protocol.startsWith('http')) {
+      const host = (window.location.hostname || '').toLowerCase();
+      // Se estiver rodando direto no InfinityFree (mesma origem evita bloqueio anti-bot e mistura HTTP/HTTPS)
+      if (host.endsWith('.rf.gd') || host.endsWith('.infinityfreeapp.com') || host.endsWith('.epizy.com') || host.endsWith('.42web.io')) {
+        return window.location.origin + '/api';
+      }
+    }
     if (typeof window !== 'undefined' && window.TOP10_SERVER_CONFIG && window.TOP10_SERVER_CONFIG.serverUrl && window.TOP10_SERVER_CONFIG.serverUrl.trim()) {
       const configUrl = this.normalizeUrl(window.TOP10_SERVER_CONFIG.serverUrl);
       const custom = localStorage.getItem(STORAGE_KEYS.SERVER_URL);
@@ -52,12 +59,11 @@ const SERVER_CONFIG = {
     }
     if (typeof window !== 'undefined' && window.location && window.location.protocol.startsWith('http')) {
       const host = window.location.hostname || '';
-      // Se não for o domínio padrão *.github.io (que não possui rotas /api sem Cloudflare Route)
       if (!host.endsWith('github.io')) {
         return window.location.origin + '/api';
       }
     }
-    return 'https://top10cargas.com/api';
+    return 'https://top10cargas.rf.gd/api';
   },
   setUrl(url) {
     if (url && url.trim()) {
@@ -437,7 +443,7 @@ class Store {
       try {
         const cleanUser = Object.assign({}, u);
         delete cleanUser._pendingSync;
-        await this._fetchJson(`${baseUrl}/users`, {
+        await this._fetchJson(`${baseUrl}/users.php`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(cleanUser)
@@ -457,7 +463,7 @@ class Store {
       try {
         const cleanQuote = Object.assign({}, q);
         delete cleanQuote._pendingSync;
-        await this._fetchJson(`${baseUrl}/quotes`, {
+        await this._fetchJson(`${baseUrl}/quotes.php`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(cleanQuote)
@@ -474,7 +480,7 @@ class Store {
       try {
         const cleanMsg = Object.assign({}, m);
         delete cleanMsg._pendingSync;
-        await this._fetchJson(`${baseUrl}/messages`, {
+        await this._fetchJson(`${baseUrl}/messages.php`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(cleanMsg)
@@ -499,13 +505,12 @@ class Store {
     this._syncPromise = (async () => {
       const baseUrl = this.serverConfig.getUrl();
       try {
-        // Tenta primeiro a rota rápida /sync (Cloudflare Worker + D1)
+        // Tenta /sync.php (InfinityFree PHP + MySQL e Worker), depois fallback para /health.php + endpoints individuais
         let syncData = null;
         try {
-          syncData = await this._fetchJson(`${baseUrl}/sync`, {}, 5000);
+          syncData = await this._fetchJson(`${baseUrl}/sync.php`, {}, 6000);
         } catch (syncErr) {
-          // Fallback para APIs legadas PHP/Express (/health.php + /users.php + /quotes.php + /messages.php)
-          const healthData = await this._fetchJson(`${baseUrl}/health.php`, {}, 4000);
+          const healthData = await this._fetchJson(`${baseUrl}/health.php`, {}, 5000);
           this.serverDatabaseName = healthData.database || healthData.server || 'API Central';
           const [uData, qData, mData] = await Promise.all([
             this._fetchJson(`${baseUrl}/users.php`, {}, 5000).catch(() => ({ users: [] })),
@@ -513,6 +518,7 @@ class Store {
             this._fetchJson(`${baseUrl}/messages.php`, {}, 5000).catch(() => ({ messages: [] }))
           ]);
           syncData = {
+            database: healthData.database || healthData.server,
             users: uData.users || [],
             quotes: qData.quotes || [],
             messages: mData.messages || []
@@ -522,9 +528,7 @@ class Store {
         this.serverOnline = true;
         this.serverError = null;
         this.serverLastSync = new Date().toISOString();
-        if (!this.serverDatabaseName) {
-          this.serverDatabaseName = 'Cloudflare D1';
-        }
+        this.serverDatabaseName = syncData.database || this.serverDatabaseName || 'MySQL (InfinityFree)';
 
         const serverUsers = Array.isArray(syncData.users) ? syncData.users : [];
         const serverQuotes = Array.isArray(syncData.quotes) ? syncData.quotes : [];
@@ -542,7 +546,7 @@ class Store {
         return true;
       } catch (e) {
         this.serverOnline = false;
-        this.serverError = e.message || 'Não foi possível conectar ao banco Cloudflare.';
+        this.serverError = e.message || 'Não foi possível conectar ao servidor.';
         return false;
       } finally {
         this._syncPromise = null;
@@ -565,16 +569,11 @@ class Store {
     }
 
     try {
-      let data;
-      try {
-        data = await this._fetchJson(`${baseUrl}/health`, {}, 5000);
-      } catch (e) {
-        data = await this._fetchJson(`${baseUrl}/health.php`, {}, 5000);
-      }
+      const data = await this._fetchJson(`${baseUrl}/health.php`, {}, 5000);
 
       this.serverOnline = true;
       this.serverError = null;
-      this.serverDatabaseName = data.database || data.server || 'Cloudflare D1';
+      this.serverDatabaseName = data.database || data.server || 'MySQL (InfinityFree)';
       this.serverLastSync = new Date().toISOString();
       return { ok: true, data };
     } catch (err) {
@@ -590,7 +589,7 @@ class Store {
     try {
       const payload = Object.assign({}, userData);
       delete payload._pendingSync;
-      await this._fetchJson(`${baseUrl}/users`, {
+      await this._fetchJson(`${baseUrl}/users.php`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
@@ -614,7 +613,7 @@ class Store {
     try {
       const payload = Object.assign({}, quoteData);
       delete payload._pendingSync;
-      await this._fetchJson(`${baseUrl}/quotes`, {
+      await this._fetchJson(`${baseUrl}/quotes.php`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
@@ -639,8 +638,8 @@ class Store {
     if (!this.serverConfig.isEnabled()) return false;
     const baseUrl = this.serverConfig.getUrl();
     try {
-      await this._fetchJson(`${baseUrl}/quotes/${encodeURIComponent(quoteId)}`, {
-        method: 'PUT',
+      await this._fetchJson(`${baseUrl}/quotes.php?id=${encodeURIComponent(quoteId)}&_method=PUT`, {
+        method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updates)
       }, 5000);
@@ -657,8 +656,8 @@ class Store {
     if (!this.serverConfig.isEnabled()) return false;
     const baseUrl = this.serverConfig.getUrl();
     try {
-      await this._fetchJson(`${baseUrl}/users/${encodeURIComponent(userId)}`, {
-        method: 'PUT',
+      await this._fetchJson(`${baseUrl}/users.php?id=${encodeURIComponent(userId)}&_method=PUT`, {
+        method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updates)
       }, 5000);
@@ -675,8 +674,8 @@ class Store {
     if (!this.serverConfig.isEnabled()) return false;
     const baseUrl = this.serverConfig.getUrl();
     try {
-      await this._fetchJson(`${baseUrl}/users/${encodeURIComponent(userId)}`, {
-        method: 'DELETE'
+      await this._fetchJson(`${baseUrl}/users.php?id=${encodeURIComponent(userId)}&_method=DELETE`, {
+        method: 'POST'
       }, 5000);
       this.serverOnline = true;
       return true;
@@ -690,8 +689,8 @@ class Store {
     if (!this.serverConfig.isEnabled()) return false;
     const baseUrl = this.serverConfig.getUrl();
     try {
-      await this._fetchJson(`${baseUrl}/quotes/${encodeURIComponent(quoteId)}`, {
-        method: 'DELETE'
+      await this._fetchJson(`${baseUrl}/quotes.php?id=${encodeURIComponent(quoteId)}&_method=DELETE`, {
+        method: 'POST'
       }, 5000);
       this.serverOnline = true;
       return true;
@@ -707,7 +706,7 @@ class Store {
     try {
       const payload = Object.assign({}, msgData);
       delete payload._pendingSync;
-      await this._fetchJson(`${baseUrl}/messages`, {
+      await this._fetchJson(`${baseUrl}/messages.php`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
@@ -2056,8 +2055,8 @@ class Store {
       this.saveMessages();
       if (this.serverConfig.isEnabled()) {
         const baseUrl = this.serverConfig.getUrl();
-        fetch(`${baseUrl}/messages/read`, {
-          method: 'PUT',
+        fetch(`${baseUrl}/messages.php?action=read`, {
+          method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ recipientId, senderId })
         }).catch(() => {});

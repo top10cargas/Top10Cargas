@@ -581,8 +581,8 @@
       </div>
 
       <div class="flex items-center gap-2 flex-wrap sm:flex-nowrap">
-        <button onclick="app.openServerConfigModal()" class="px-3 py-1.5 sm:px-4 sm:py-2 bg-wine-900 hover:bg-wine-800 text-yellowbrand-300 text-xs font-bold rounded-xl border border-yellowbrand-500/40 flex items-center gap-1.5 transition" title="Configurar conexão com o banco de dados Cloudflare D1">
-          <i data-lucide="server" class="w-3.5 h-3.5 sm:w-4 sm:h-4 text-yellowbrand-400"></i> Cloudflare DB
+        <button onclick="app.openServerConfigModal()" class="px-3 py-1.5 sm:px-4 sm:py-2 bg-wine-900 hover:bg-wine-800 text-yellowbrand-300 text-xs font-bold rounded-xl border border-yellowbrand-500/40 flex items-center gap-1.5 transition" title="Configurar conexão com o banco de dados MySQL / API">
+          <i data-lucide="server" class="w-3.5 h-3.5 sm:w-4 sm:h-4 text-yellowbrand-400"></i> Banco de Dados
           <span id="admin-server-status-dot" class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" title="Status da conexão com o banco de dados"></span>
         </button>
         <button onclick="app.refreshAdminData()" class="px-3 py-1.5 sm:px-4 sm:py-2 bg-wine-800 hover:bg-wine-700 text-yellowbrand-300 text-xs font-bold rounded-xl border border-yellowbrand-500/30 flex items-center gap-1.5 transition" title="Recarregar cotações e usuários do servidor">
@@ -597,17 +597,17 @@
       </div>
     </div>
 
-    <!-- Alerta de Sincronização Cloudflare D1 (Exibido apenas se a API estiver offline/não configurada) -->
+    <!-- Alerta de Sincronização do Banco de Dados (Exibido apenas se a API estiver offline/não configurada) -->
     <div id="admin-db-warning-banner" class="hidden mb-4 p-3.5 bg-rose-50 border border-rose-200 rounded-xl shadow-xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs text-rose-900">
       <div class="flex items-start gap-2.5">
         <i data-lucide="alert-triangle" class="w-4 h-4 text-rose-600 mt-0.5 flex-shrink-0"></i>
         <div>
-          <strong class="font-bold block">Banco de Dados Cloudflare Desconectado</strong>
-          <span id="admin-db-warning-message" class="text-rose-700">Configure a URL do seu Cloudflare Worker em js/config.js para ver contas e cotações de outros dispositivos.</span>
+          <strong class="font-bold block">Banco de Dados Desconectado</strong>
+          <span id="admin-db-warning-message" class="text-rose-700">Verifique a conexão com a API MySQL (top10cargas.rf.gd/api) para ver usuários e cotações de outros dispositivos.</span>
         </div>
       </div>
       <button onclick="app.openServerConfigModal()" class="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-lg text-xs transition flex-shrink-0">
-        Configurar Cloudflare DB
+        Configurar Banco de Dados
       </button>
     </div>
 

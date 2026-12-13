@@ -1,7 +1,7 @@
 <?php
 require_once __DIR__ . '/config.php';
 
-$method = $_SERVER['REQUEST_METHOD'];
+$method = strtoupper($_GET['_method'] ?? $_SERVER['HTTP_X_HTTP_METHOD_OVERRIDE'] ?? $_SERVER['REQUEST_METHOD']);
 $input = getJsonInput();
 $pdo = getPdoConnection();
 

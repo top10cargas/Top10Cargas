@@ -3538,7 +3538,7 @@ class App {
       if (res && res.ok && res.data) {
         if (badge) {
           badge.className = 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-900 border border-emerald-300';
-          badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-emerald-500"></span> 🟢 Cloudflare DB Online';
+          badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-emerald-500"></span> 🟢 Banco de Dados Online';
         }
         if (statsInfo) {
           statsInfo.classList.remove('hidden');

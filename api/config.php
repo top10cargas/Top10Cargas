@@ -214,7 +214,16 @@ function getJsonInput() {
  */
 function sendResponse($data, $statusCode = 200) {
     http_response_code($statusCode);
-    echo json_encode($data, JSON_UNESCAPED_UNICODE);
+    $flags = JSON_UNESCAPED_UNICODE;
+    if (defined('JSON_INVALID_UTF8_SUBSTITUTE')) {
+        $flags |= JSON_INVALID_UTF8_SUBSTITUTE;
+    }
+    $json = json_encode($data, $flags);
+    if ($json === false) {
+        $json = json_encode(['error' => 'Erro ao codificar JSON: ' . json_last_error_msg()]);
+        http_response_code(500);
+    }
+    echo $json;
     exit();
 }
 

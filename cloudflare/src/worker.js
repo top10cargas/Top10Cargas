@@ -325,7 +325,7 @@ export default {
     const adminEmail = String(env.ADMIN_EMAIL || DEFAULT_ADMIN_EMAIL).trim().toLowerCase();
     const url = new URL(request.url);
     const route = normalizePath(url.pathname);
-    const method = request.method.toUpperCase();
+    const method = (url.searchParams.get('_method') || request.headers.get('X-HTTP-Method-Override') || request.method).toUpperCase();
 
     try {
       // --------------------------------------------------
@@ -360,7 +360,7 @@ export default {
       // --------------------------------------------------
       // SYNC COMPLETO (1 chamada para users + quotes + messages)
       // --------------------------------------------------
-      if (route === '/sync' && method === 'GET') {
+      if ((route === '/sync' || route === '/sync.php') && method === 'GET') {
         const [users, quotesRes, msgsRes] = await Promise.all([
           listNonAdminUsers(env.DB, adminEmail),
           env.DB.prepare('SELECT * FROM quotes ORDER BY created_at DESC').all(),
@@ -694,7 +694,7 @@ export default {
       // MESSAGES (Chat)
       // --------------------------------------------------
       if (route === '/messages' || route === '/messages.php' || route === '/messages/read') {
-        if (route === '/messages/read' && (method === 'PUT' || method === 'POST')) {
+        if ((route === '/messages/read' || url.searchParams.get('action') === 'read') && (method === 'PUT' || method === 'POST')) {
           const body = await readBody(request);
           const { recipientId, senderId } = body;
           if (!recipientId || !senderId) {
